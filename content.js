@@ -7,44 +7,121 @@
     'search', 'compose', 'intent', 'login', 'logout', 'tos', 'privacy', 'jobs'
   ]);
 
-  let currentRoute = null; // { owner, ownerLower, mode: 'followers' | 'following' }
+  let currentRoute = null; // { owner, ownerLower, mode: 'followers' | 'verified_followers' | 'following' | 'profile' }
   let collected = new Map(); // handleLower -> { handle, name, followsYou }
+  let cachedTotals = { followers: null, following: null };
   let observer = null;
   let scanTimer = null;
   let collapsed = false;
   let widgetEl = null;
 
   function parseRoute(pathname) {
-    const m = pathname.match(/^\/([A-Za-z0-9_]{1,20})\/(followers|verified_followers|following)\/?$/i);
+    const listMatch = pathname.match(/^\/([A-Za-z0-9_]{1,20})\/(followers|verified_followers|following)\/?$/i);
+    if (listMatch) {
+      const owner = listMatch[1];
+      const ownerLower = owner.toLowerCase();
+      if (RESERVED.has(ownerLower)) return null;
+      const mode = listMatch[2].toLowerCase();
+      return { owner, ownerLower, mode };
+    }
+    const profileMatch = pathname.match(/^\/([A-Za-z0-9_]{1,20})\/?$/i);
+    if (profileMatch) {
+      const owner = profileMatch[1];
+      const ownerLower = owner.toLowerCase();
+      if (RESERVED.has(ownerLower)) return null;
+      return { owner, ownerLower, mode: 'profile' };
+    }
+    return null;
+  }
+
+  function parseCompactCount(str) {
+    if (!str) return null;
+    const cleaned = str.replace(/,/g, '').trim();
+    const m = cleaned.match(/^(\d+(?:\.\d+)?)\s*([KkMmWw万]?)$/);
     if (!m) return null;
-    const owner = m[1];
-    const ownerLower = owner.toLowerCase();
-    if (RESERVED.has(ownerLower)) return null;
-    const rawMode = m[2].toLowerCase();
-    const mode = rawMode === 'following' ? 'following' : 'followers';
-    return { owner, ownerLower, mode, rawMode };
+    const num = parseFloat(m[1]);
+    if (!Number.isFinite(num)) return null;
+    const unit = m[2].toUpperCase();
+    if (unit === 'K') return Math.round(num * 1000);
+    if (unit === 'M') return Math.round(num * 1000000);
+    if (unit === 'W' || m[2] === '万') return Math.round(num * 10000);
+    return Math.round(num);
+  }
+
+  function extractTextWithEmoji(el) {
+    if (!el) return '';
+    let out = '';
+    const walk = (node) => {
+      if (node.nodeType === Node.TEXT_NODE) {
+        out += node.nodeValue || '';
+      } else if (node.nodeType === Node.ELEMENT_NODE) {
+        const tag = node.tagName;
+        if (tag === 'IMG') {
+          const alt = node.getAttribute('alt') || '';
+          const src = node.getAttribute('src') || '';
+          if (alt && (src.includes('/emoji/') || alt.length <= 4)) {
+            out += alt;
+          }
+          return;
+        }
+        if (tag === 'SVG' || tag === 'STYLE' || tag === 'SCRIPT') return;
+        for (const child of node.childNodes) walk(child);
+      }
+    };
+    walk(el);
+    return out.replace(/\s+/g, ' ').trim();
   }
 
   function extractUserFromCell(cell) {
-    const links = cell.querySelectorAll('a[href^="/"][role="link"]');
+    const links = Array.from(cell.querySelectorAll('a[href^="/"][role="link"]'));
     let handle = '';
-    let name = '';
+    let handleHref = '';
+
+    // 1. Lock onto the FIRST non-hidden single-segment @handle link in the card header.
+    //    Immediately break so any @mentions inside the user's bio NEVER overwrite it.
     for (const a of links) {
+      if (a.getAttribute('aria-hidden') === 'true') continue;
       const href = a.getAttribute('href') || '';
       const m = href.match(/^\/([A-Za-z0-9_]{1,20})$/);
       if (!m) continue;
       const cand = m[1];
       if (RESERVED.has(cand.toLowerCase())) continue;
-      const text = (a.innerText || '').trim();
-      if (!handle) handle = cand;
-      if (text && !text.startsWith('@') && !name) {
-        name = text.split('\n')[0].trim();
+      const txt = (a.textContent || '').trim();
+      if (txt.startsWith('@') && txt.slice(1).toLowerCase() === cand.toLowerCase()) {
+        handle = txt.slice(1);
+        handleHref = href.toLowerCase();
+        break;
       }
-      if (text.startsWith('@')) {
-        handle = text.slice(1).split(/\s/)[0].trim() || cand;
+    }
+
+    // Fallback: use first single-segment link (e.g. avatar link) if @handle text link was structured differently
+    if (!handle) {
+      for (const a of links) {
+        const href = a.getAttribute('href') || '';
+        const m = href.match(/^\/([A-Za-z0-9_]{1,20})$/);
+        if (!m) continue;
+        const cand = m[1];
+        if (RESERVED.has(cand.toLowerCase())) continue;
+        handle = cand;
+        handleHref = href.toLowerCase();
+        break;
       }
     }
     if (!handle) return null;
+
+    // 2. Find display name ONLY from the non-hidden header link matching the exact same href
+    let name = '';
+    for (const a of links) {
+      if (a.getAttribute('aria-hidden') === 'true') continue;
+      const href = (a.getAttribute('href') || '').toLowerCase();
+      if (href !== handleHref) continue;
+      const raw = extractTextWithEmoji(a);
+      if (raw && !raw.startsWith('@')) {
+        name = raw;
+        break;
+      }
+    }
+
     const followsYou = Boolean(cell.querySelector('[data-testid="userFollowIndicator"]'));
     return {
       handle,
@@ -54,9 +131,63 @@
     };
   }
 
+  function readStore() {
+    return new Promise((resolve) => {
+      chrome.storage.local.get([STORAGE_KEY], (res) => {
+        resolve(res[STORAGE_KEY] || { accounts: {}, lastAccount: '' });
+      });
+    });
+  }
+
+  function writeStore(data) {
+    return new Promise((resolve) => {
+      chrome.storage.local.set({ [STORAGE_KEY]: data }, resolve);
+    });
+  }
+
+  async function captureProfileTotals(owner, ownerLower) {
+    const primary = document.querySelector('[data-testid="primaryColumn"]');
+    if (!primary) return;
+    const links = primary.querySelectorAll('a[href^="/"]');
+    let followers = null;
+    let following = null;
+    for (const a of links) {
+      const href = (a.getAttribute('href') || '').toLowerCase();
+      if (href === `/${ownerLower}/verified_followers` || href === `/${ownerLower}/followers`) {
+        const numSpan = a.querySelector('span span') || a.querySelector('span');
+        const val = parseCompactCount(numSpan ? numSpan.textContent : a.textContent.split(/\s+/)[0]);
+        if (val !== null) followers = val;
+      } else if (href === `/${ownerLower}/following`) {
+        const numSpan = a.querySelector('span span') || a.querySelector('span');
+        const val = parseCompactCount(numSpan ? numSpan.textContent : a.textContent.split(/\s+/)[0]);
+        if (val !== null) following = val;
+      }
+    }
+    if (followers === null && following === null) return;
+    const store = await readStore();
+    if (!store.accounts) store.accounts = {};
+    if (!store.accounts[ownerLower]) {
+      store.accounts[ownerLower] = {
+        handle: owner,
+        followersSnapshots: [],
+        followingSnapshots: []
+      };
+    }
+    const acct = store.accounts[ownerLower];
+    acct.handle = owner;
+    if (followers !== null) acct.knownFollowersCount = followers;
+    if (following !== null) acct.knownFollowingCount = following;
+    await writeStore(store);
+  }
+
   function scanVisibleCells() {
     if (!currentRoute) return;
-    // Strictly inspect primaryColumn only so sidebar "Who to follow" recommendations are NEVER mixed in.
+    if (currentRoute.mode === 'profile') {
+      void captureProfileTotals(currentRoute.owner, currentRoute.ownerLower);
+      return;
+    }
+    if (currentRoute.mode === 'verified_followers') return;
+
     const primary = document.querySelector('[data-testid="primaryColumn"]');
     if (!primary) return;
     const cells = primary.querySelectorAll('[data-testid="UserCell"]');
@@ -85,22 +216,8 @@
     }, 180);
   }
 
-  function readStore() {
-    return new Promise((resolve) => {
-      chrome.storage.local.get([STORAGE_KEY], (res) => {
-        resolve(res[STORAGE_KEY] || { accounts: {}, lastAccount: '' });
-      });
-    });
-  }
-
-  function writeStore(data) {
-    return new Promise((resolve) => {
-      chrome.storage.local.set({ [STORAGE_KEY]: data }, resolve);
-    });
-  }
-
   async function saveCurrentSnapshot() {
-    if (!currentRoute) return;
+    if (!currentRoute || currentRoute.mode === 'profile' || currentRoute.mode === 'verified_followers') return;
     scanVisibleCells();
     const list = Array.from(collected.values());
     if (!list.length) {
@@ -125,14 +242,15 @@
     const snap = {
       id: 'snap_' + Date.now().toString(36),
       createdAt: Date.now(),
-      source: currentRoute.rawMode,
+      source: currentRoute.mode,
       count: list.length,
+      expectedTotal: currentRoute.mode === 'followers' ? (acct.knownFollowersCount || null) : (acct.knownFollowingCount || null),
       users: list
     };
 
     let summaryMsg = '';
     if (currentRoute.mode === 'followers') {
-      const prev = acct.followersSnapshots[0];
+      const prev = acct.followersSnapshots.find((s) => s.source !== 'archive');
       acct.followersSnapshots.unshift(snap);
       if (acct.followersSnapshots.length > 30) acct.followersSnapshots.length = 30;
       if (prev && Array.isArray(prev.users)) {
@@ -145,6 +263,9 @@
         summaryMsg = `已保存(${list.length}人) · 对比上次：少 ${lost} / 增 ${gained}`;
       } else {
         summaryMsg = `已保存首份粉丝快照（${list.length} 人）`;
+      }
+      if (acct.knownFollowersCount && list.length < acct.knownFollowersCount * 0.85) {
+        summaryMsg += `（提示：主页总粉丝约 ${acct.knownFollowersCount}，可能未滚到底）`;
       }
     } else {
       acct.followingSnapshots.unshift(snap);
@@ -174,9 +295,9 @@
       'position:fixed', 'right:18px', 'bottom:18px', 'z-index:2147483640',
       'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif',
       'font-size:13px', 'line-height:1.45', 'color:#f5f7fa',
-      'background:rgba(21,28,40,0.94)', 'border:1px solid rgba(241,186,80,0.45)',
-      'border-radius:14px', 'box-shadow:0 8px 28px rgba(0,0,0,0.38)',
-      'backdrop-filter:blur(8px)', 'padding:12px 14px', 'width:262px',
+      'background:rgba(21,28,40,0.95)', 'border:1px solid rgba(241,186,80,0.48)',
+      'border-radius:14px', 'box-shadow:0 8px 28px rgba(0,0,0,0.4)',
+      'backdrop-filter:blur(8px)', 'padding:12px 14px', 'width:274px',
       'box-sizing:border-box', 'user-select:none'
     ].join(';');
 
@@ -188,16 +309,22 @@
       <div class="xut-body">
         <div class="xut-meta" style="color:#cfd6e0;font-size:12px;margin-bottom:6px;"></div>
         <div class="xut-count" style="font-size:15px;font-weight:700;color:#ffffff;margin-bottom:8px;"></div>
-        <div style="font-size:11px;color:#9aa5b4;margin-bottom:10px;">手动慢慢往下滚即可自动记录，滚完到底部点保存，不触发风控。</div>
-        <div style="display:flex;gap:8px;">
+        <div class="xut-tip" style="font-size:11.5px;color:#9aa5b4;margin-bottom:10px;line-height:1.45;"></div>
+        <div class="xut-actions" style="display:flex;gap:8px;">
           <button class="xut-save" type="button" style="flex:1;background:#f1ba50;color:#2b1d05;border:none;border-radius:8px;padding:7px 10px;font-weight:700;cursor:pointer;font-size:12px;">保存快照</button>
           <button class="xut-reset" type="button" style="background:rgba(255,255,255,0.1);color:#e5e9f0;border:1px solid rgba(255,255,255,0.16);border-radius:8px;padding:7px 9px;cursor:pointer;font-size:12px;">清空</button>
         </div>
-        <div class="xut-status" style="display:none;margin-top:8px;padding:6px 8px;border-radius:7px;background:rgba(41,174,140,0.18);color:#8ff0d2;font-size:11.5px;word-break:break-word;"></div>
+        <div class="xut-status" style="display:none;margin-top:8px;padding:6px 8px;border-radius:7px;background:rgba(41,174,140,0.18);color:#8ff0d2;font-size:11.5px;word-break:break-word;line-height:1.45;"></div>
       </div>
     `;
 
-    widgetEl.querySelector('.xut-save').addEventListener('click', saveCurrentSnapshot);
+    widgetEl.querySelector('.xut-save').addEventListener('click', () => {
+      if (currentRoute?.mode === 'verified_followers') {
+        location.href = `/${currentRoute.owner}/followers`;
+        return;
+      }
+      saveCurrentSnapshot();
+    });
     widgetEl.querySelector('.xut-reset').addEventListener('click', () => {
       collected.clear();
       scanVisibleCells();
@@ -208,7 +335,7 @@
       collapsed = !collapsed;
       widgetEl.querySelector('.xut-body').style.display = collapsed ? 'none' : 'block';
       widgetEl.querySelector('.xut-toggle').textContent = collapsed ? '展开' : '收起';
-      widgetEl.style.width = collapsed ? 'auto' : '262px';
+      widgetEl.style.width = collapsed ? 'auto' : '274px';
     });
 
     document.documentElement.appendChild(widgetEl);
@@ -222,29 +349,74 @@
   }
 
   function updateWidget() {
-    if (!currentRoute) return;
+    if (!currentRoute || currentRoute.mode === 'profile') return;
     ensureWidget();
     const meta = widgetEl.querySelector('.xut-meta');
     const countEl = widgetEl.querySelector('.xut-count');
-    const modeLabel = currentRoute.mode === 'followers' ? '粉丝列表' : '正在关注';
+    const tipEl = widgetEl.querySelector('.xut-tip');
+    const saveBtn = widgetEl.querySelector('.xut-save');
+    const resetBtn = widgetEl.querySelector('.xut-reset');
+
+    if (currentRoute.mode === 'verified_followers') {
+      meta.textContent = `@${currentRoute.owner} · 认证关注者页`;
+      countEl.textContent = '⚠️ 当前只显示蓝 V 粉丝';
+      countEl.style.color = '#ffd27d';
+      tipEl.textContent = '蓝 V 账号点主页“关注者”会默认进此页，缺少普通粉丝。请先切到「关注者」全量页再滚屏存快照，避免误判取关。';
+      saveBtn.textContent = '切到全部关注者页';
+      resetBtn.style.display = 'none';
+      return;
+    }
+
+    countEl.style.color = '#ffffff';
+    resetBtn.style.display = '';
+    saveBtn.textContent = '保存快照';
+    tipEl.textContent = '手动慢慢往下滚即可自动记录，滚完到底部点保存，不触发风控。';
+
+    const modeLabel = currentRoute.mode === 'followers' ? '全部粉丝' : '正在关注';
     meta.textContent = `@${currentRoute.owner} · ${modeLabel}`;
     const total = collected.size;
+
     if (currentRoute.mode === 'following') {
       let notBack = 0;
       for (const u of collected.values()) if (!u.followsYou) notBack++;
-      countEl.textContent = `已记录 ${total} 人 · 未回关 ${notBack} 人`;
+      const totalSuffix = cachedTotals.following ? ` / 约 ${cachedTotals.following}` : '';
+      countEl.textContent = `已记录 ${total}${totalSuffix} 人 · 未回关 ${notBack} 人`;
     } else {
-      countEl.textContent = `已记录 ${total} 位粉丝`;
+      const totalSuffix = cachedTotals.followers ? ` / 约 ${cachedTotals.followers}` : '';
+      countEl.textContent = `已记录 ${total}${totalSuffix} 位粉丝`;
     }
+  }
+
+  async function loadCachedTotals(ownerLower) {
+    const store = await readStore();
+    const acct = store.accounts?.[ownerLower];
+    cachedTotals = {
+      followers: acct?.knownFollowersCount || null,
+      following: acct?.knownFollowingCount || null
+    };
+    updateWidget();
   }
 
   function startWatching(route) {
     currentRoute = route;
     collected = new Map();
+    cachedTotals = { followers: null, following: null };
+
+    if (route.mode === 'profile') {
+      removeWidget();
+      if (!observer) {
+        observer = new MutationObserver(scheduleScan);
+        observer.observe(document.body, { childList: true, subtree: true });
+      }
+      scheduleScan();
+      return;
+    }
+
     ensureWidget();
-    updateWidget();
     const status = widgetEl?.querySelector('.xut-status');
     if (status) status.style.display = 'none';
+    updateWidget();
+    void loadCachedTotals(route.ownerLower);
     scanVisibleCells();
     if (!observer) {
       observer = new MutationObserver(scheduleScan);
