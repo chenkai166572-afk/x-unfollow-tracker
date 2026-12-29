@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "X 粉丝变动与未回关助手（本地防风控版）",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "纯本地只读记录你的 X 粉丝快照与未回关名单，对比取关变动。不调用接口、不自动操作、不上传任何数据。",
   "permissions": [
     "storage"
