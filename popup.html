@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>X 粉丝变动助手</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <img src="icons/icon48.png" alt="" />
+      <div>
+        <h1>X 粉丝变动助手</h1>
+        <span class="safe-tag">纯本地只读 · 零风控</span>
+      </div>
+    </div>
+    <select id="accountSelect" aria-label="选择账号"></select>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="diff" type="button">取关对比</button>
+    <button class="tab" data-tab="notback" type="button">未回关</button>
+    <button class="tab" data-tab="manage" type="button">归档与快照</button>
+  </nav>
+
+  <main>
+    <!-- Tab 1: Unfollow Diff -->
+    <section id="panel-diff" class="panel active">
+      <div class="selectors">
+        <label>旧快照
+          <select id="oldSnap"></select>
+        </label>
+        <label>新快照
+          <select id="newSnap"></select>
+        </label>
+      </div>
+
+      <div id="diffWarn" class="warn hidden"></div>
+
+      <div class="stats">
+        <button id="showLost" class="stat stat-lost active" type="button">
+          <b id="lostCount">0</b>
+          <span>已取关 / 消失</span>
+        </button>
+        <button id="showGained" class="stat stat-gained" type="button">
+          <b id="gainedCount">0</b>
+          <span>新增粉丝</span>
+        </button>
+      </div>
+
+      <div class="toolbar">
+        <input id="diffSearch" type="search" placeholder="搜索昵称或 @用户名" />
+        <button id="copyDiff" class="btn-outline" type="button">复制名单</button>
+      </div>
+
+      <div id="diffList" class="user-list"></div>
+    </section>
+
+    <!-- Tab 2: Not Following Back -->
+    <section id="panel-notback" class="panel">
+      <div id="notBackMeta" class="meta-bar">尚未保存「正在关注」名单</div>
+      <div class="toolbar">
+        <input id="notBackSearch" type="search" placeholder="搜索未回关用户" />
+        <button id="copyNotBack" class="btn-outline" type="button">复制名单</button>
+      </div>
+      <div id="notBackList" class="user-list"></div>
+    </section>
+
+    <!-- Tab 3: Archive Import & Snapshot Management -->
+    <section id="panel-manage" class="panel">
+      <div class="card">
+        <h3>导入 X 官方归档或备份</h3>
+        <p class="hint">支持直接导入 X 官方导出的 <code>follower.js</code>（零滚动完整粉丝快照），或本插件导出的 JSON 备份。</p>
+        <div class="row">
+          <input id="importHandle" type="text" placeholder="归档所属账号名（如 your_handle）" />
+        </div>
+        <div class="row">
+          <input id="fileInput" type="file" accept=".js,.json" hidden />
+          <button id="btnImportFile" class="btn-primary" type="button">选择 follower.js / JSON 导入</button>
+          <button id="btnExportJson" class="btn-outline" type="button">导出备份</button>
+        </div>
+        <div id="importMsg" class="info hidden"></div>
+      </div>
+
+      <div class="card">
+        <h3>已保存的快照</h3>
+        <div id="snapList" class="snap-list"></div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="popup.js"></script>
+</body>
+</html>
